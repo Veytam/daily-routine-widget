@@ -1,0 +1,18 @@
+[package]
+name = "daily-routine-widget"
+version = "0.1.0"
+edition = "2021"
+description = "Always-on-top виджет «дела на сегодня» — шасси без блоков, готовое к наполнению"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+libc = "0.2"
+dirs = "5"
+
+[profile.release]
+opt-level = 2
+strip = true
