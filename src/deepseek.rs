@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,6 +43,7 @@ impl Provider {
         }
     }
 
+    #[allow(dead_code)]
     pub fn toggled(self) -> Provider {
         match self {
             Provider::DeepSeek => Provider::OpenAi,

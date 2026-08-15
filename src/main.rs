@@ -4,16 +4,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod build;
+mod chat;
 mod config;
-mod data;
 mod deepseek;
 mod instance;
 mod state;
+mod tasks;
 mod theme;
 mod winctl;
 
 use config::Config;
-use data::Metrics;
+
+const SEED_DATE: &str = "2026-08-15";
+const SEED_TASKS: &[&str] = &[
+    "Разобраться с моделью в осциллограмме, попробовать меньшую",
+    "Сделать резюме для LLM",
+    "Сделать раздел в виджете с делами на сегодня",
+    "Запустить бота на hh",
+    "Подумать над ботом, который бы анализировал чат в ТГ с расписанием и выдавал полное расписание, плюс что нужно подготовить (для Уника)",
+    "Въебать удлинитель к столу",
+];
 
 const GRIP: f32 = 16.0;
 const PRESENT_SIZE: f32 = 30.0;
@@ -28,8 +38,14 @@ struct Shared {
 struct App {
     cfg: Config,
     shared: Arc<Shared>,
-    metrics: Metrics,
+    tasks: tasks::Store,
     last_mtime: Option<std::time::SystemTime>,
+    today: Arc<std::sync::Mutex<String>>,
+    today_label: Arc<std::sync::Mutex<String>>,
+    chat: chat::History,
+    chat_input: String,
+    deepseek: Option<deepseek::Job>,
+    deepseek_since: Option<Instant>,
     currently_visible: bool,
     pinned: bool,
     theme: theme::Theme,
@@ -46,7 +62,36 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg: Config, shared: Arc<Shared>, st: state::State) -> Self {
-        let (metrics, last_mtime) = data::load(&cfg.json_path);
+        let mut tasks = tasks::load(&cfg.json_path);
+        tasks.seed_if_empty(SEED_DATE, SEED_TASKS);
+        tasks::save(&cfg.json_path, &tasks);
+        let last_mtime = std::fs::metadata(&cfg.json_path).and_then(|m| m.modified()).ok();
+
+        let chat = chat::load();
+
+        let today = Arc::new(std::sync::Mutex::new(tasks::today_key()));
+        let today_label = Arc::new(std::sync::Mutex::new(tasks::today_label()));
+        {
+            let today = today.clone();
+            let today_label = today_label.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let key = tasks::today_key();
+                let label = tasks::today_label();
+                let changed = today.lock().map(|mut g| {
+                    let changed = *g != key;
+                    *g = key;
+                    changed
+                }).unwrap_or(false);
+                if let Ok(mut g) = today_label.lock() {
+                    *g = label;
+                }
+                if changed {
+                    ctx.request_repaint();
+                }
+            });
+        }
 
         {
             let shared = shared.clone();
@@ -125,8 +170,14 @@ impl App {
         Self {
             cfg,
             shared,
-            metrics,
+            tasks,
             last_mtime,
+            today,
+            today_label,
+            chat,
+            chat_input: String::new(),
+            deepseek: None,
+            deepseek_since: None,
             currently_visible: true,
             pinned: st.pinned,
             theme,
@@ -163,17 +214,21 @@ impl App {
         if let Ok(meta) = std::fs::metadata(&self.cfg.json_path) {
             if let Ok(mtime) = meta.modified() {
                 if self.last_mtime != Some(mtime) {
-                    let (metrics, mt) = data::load(&self.cfg.json_path);
-                    self.metrics = metrics;
-                    self.last_mtime = mt;
+                    self.tasks = tasks::load(&self.cfg.json_path);
+                    self.last_mtime = Some(mtime);
                 }
             }
         }
     }
 
+    fn save_tasks(&mut self) {
+        tasks::save(&self.cfg.json_path, &self.tasks);
+        self.last_mtime = std::fs::metadata(&self.cfg.json_path).and_then(|m| m.modified()).ok();
+    }
+
     fn draw_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette;
-        let title = self.metrics.title.clone();
+        let title = self.today_label.lock().ok().map(|g| g.clone());
         let pinned = self.pinned;
         let mut toggle_pin = false;
         let mut toggle_theme = false;
@@ -207,9 +262,10 @@ impl App {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.x = 1.0;
                     for p in [deepseek::Provider::DeepSeek, deepseek::Provider::OpenAi] {
+                        let model = deepseek::model_for(&self.cfg.llm_env_dir, p);
                         if ui
                             .selectable_label(self.llm_provider == p, p.label())
-                            .on_hover_text(format!("LLM: {p}"))
+                            .on_hover_text(format!("LLM: {p} ({model})"))
                             .clicked()
                         {
                             self.llm_provider = p;
@@ -306,6 +362,163 @@ impl App {
             build::start(self.build.clone(), ctx.clone());
         }
     }
+
+    fn draw_tasks(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let mut changed = false;
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .id_salt("tasks-scroll")
+            .show(ui, |ui| {
+                let Some(list) = self.tasks.days.get_mut(&today) else {
+                    ui.label(
+                        egui::RichText::new("На сегодня пока пусто — напиши в чат ниже")
+                            .size(12.0)
+                            .color(p.dim),
+                    );
+                    return;
+                };
+                if list.is_empty() {
+                    ui.label(
+                        egui::RichText::new("На сегодня пока пусто — напиши в чат ниже")
+                            .size(12.0)
+                            .color(p.dim),
+                    );
+                }
+                for task in list.iter_mut() {
+                    let was_done = task.done;
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut task.done, "").changed() {
+                            changed = true;
+                        }
+                        let mut text = egui::RichText::new(&task.text);
+                        text = if was_done {
+                            text.strikethrough().color(p.dim)
+                        } else {
+                            text.color(p.text)
+                        };
+                        ui.label(text);
+                    });
+                }
+            });
+        if changed {
+            self.save_tasks();
+        }
+    }
+
+    fn draw_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = self.palette;
+        egui::ScrollArea::vertical()
+            .max_height(180.0)
+            .id_salt("chat-scroll")
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for m in &self.chat.messages {
+                    let (prefix, color) = if m.mine {
+                        ("вы", p.text)
+                    } else {
+                        ("план", p.accent)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{prefix}: {}", m.text))
+                            .size(12.0)
+                            .color(color),
+                    );
+                }
+            });
+
+        let has_key = deepseek::key_present(&self.cfg.llm_env_dir, self.llm_provider);
+        let busy = self.deepseek.is_some();
+        ui.horizontal(|ui| {
+            let resp = ui.add_enabled(
+                has_key && !busy,
+                egui::TextEdit::singleline(&mut self.chat_input)
+                    .hint_text("дела на сегодня, завтра…")
+                    .desired_width(ui.available_width() - 30.0),
+            );
+            let enter_sent = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let clicked = ui
+                .add_enabled(has_key && !busy, egui::Button::new("➤"))
+                .clicked();
+            if (enter_sent || clicked) && has_key && !busy && !self.chat_input.trim().is_empty() {
+                self.send_chat(ctx);
+            }
+        });
+        if !has_key {
+            ui.label(
+                egui::RichText::new(format!("нет ключа в .env: {}", self.cfg.llm_env_dir.display()))
+                    .size(10.0)
+                    .color(p.err),
+            );
+        } else if busy {
+            ui.label(egui::RichText::new("думаю…").size(10.0).color(p.dim));
+        }
+    }
+
+    fn send_chat(&mut self, ctx: &egui::Context) {
+        let text = std::mem::take(&mut self.chat_input);
+        self.chat.push(true, text);
+        chat::save(&self.chat);
+        let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let today_label = self.today_label.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let system = chat::system_prompt(&today, &today_label);
+        let history = self.chat.as_llm_history();
+        self.deepseek = Some(deepseek::ask(
+            ctx.clone(),
+            self.cfg.llm_env_dir.clone(),
+            self.llm_provider,
+            system,
+            history,
+            false,
+        ));
+        self.deepseek_since = Some(Instant::now());
+    }
+
+    fn poll_deepseek(&mut self) {
+        let Some(job) = &self.deepseek else {
+            return;
+        };
+        if let Some(started) = self.deepseek_since {
+            if started.elapsed() >= deepseek::GIVE_UP {
+                job.kill();
+                self.deepseek = None;
+                self.deepseek_since = None;
+                self.chat.push(false, "ошибка: не дождался ответа, прервал запрос".to_string());
+                chat::save(&self.chat);
+                return;
+            }
+        }
+        let Some(result) = job.take() else {
+            return;
+        };
+        self.deepseek = None;
+        self.deepseek_since = None;
+        let reply = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.chat.push(false, format!("ошибка: {e}"));
+                chat::save(&self.chat);
+                return;
+            }
+        };
+        match chat::parse_tasks(&reply) {
+            Ok(parsed) => {
+                let mut added = Vec::new();
+                for t in parsed {
+                    if self.tasks.merge(&t.date, &t.text) {
+                        added.push((t.date, t.text));
+                    }
+                }
+                self.save_tasks();
+                self.chat.push(false, chat::confirmation(&added));
+            }
+            Err(e) => {
+                self.chat.push(false, e);
+            }
+        }
+        chat::save(&self.chat);
+    }
 }
 
 impl eframe::App for App {
@@ -323,6 +536,7 @@ impl eframe::App for App {
         ctx.set_visuals(self.theme.egui_visuals());
 
         self.maybe_reload();
+        self.poll_deepseek();
 
         let want_visible = self.shared.user_visible.load(Ordering::Relaxed);
         if want_visible != self.currently_visible {
@@ -396,15 +610,9 @@ impl eframe::App for App {
 
                 self.draw_header(ui, ctx);
 
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(
-                        egui::RichText::new("дела на сегодня — скоро здесь")
-                            .size(12.0)
-                            .color(p.dim),
-                    );
-                    ui.add_space(24.0);
-                });
+                self.draw_tasks(ui);
+                ui.separator();
+                self.draw_chat(ui, ctx);
 
                 draw_resize_grip(p, ui, ctx, grip_rect);
 
