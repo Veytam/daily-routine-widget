@@ -8,6 +8,7 @@ mod chat;
 mod config;
 mod deepseek;
 mod instance;
+mod menubar;
 mod state;
 mod tasks;
 mod theme;
@@ -62,6 +63,7 @@ struct App {
     present_mode: bool,
     present_size_before: Option<egui::Vec2>,
     present_resize_logs: u8,
+    menubar: Option<menubar::Menubar>,
 }
 
 impl App {
@@ -195,6 +197,7 @@ impl App {
             present_mode: false,
             present_size_before: None,
             present_resize_logs: 0,
+            menubar: menubar::Menubar::spawn(),
         }
     }
 
@@ -552,10 +555,18 @@ impl eframe::App for App {
         self.maybe_reload();
         self.poll_deepseek();
 
+        if self.menubar.as_ref().is_some_and(|m| m.poll_click()) {
+            let prev = self.shared.user_visible.load(Ordering::Relaxed);
+            self.shared.user_visible.store(!prev, Ordering::Relaxed);
+        }
+
         let want_visible = self.shared.user_visible.load(Ordering::Relaxed);
         if want_visible != self.currently_visible {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(want_visible));
             self.currently_visible = want_visible;
+            if want_visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
 
         if want_visible {

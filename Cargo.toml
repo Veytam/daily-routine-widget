@@ -16,3 +16,6 @@ dirs = "5"
 [profile.release]
 opt-level = 2
 strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = { version = "0.24.2", default-features = false }
