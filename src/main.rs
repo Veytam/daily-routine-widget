@@ -28,6 +28,7 @@ const SEED_TASKS: &[&str] = &[
 const GRIP: f32 = 16.0;
 const PRESENT_SIZE: f32 = 30.0;
 const MARGIN: f32 = 12.0;
+const CONTENT_MAX_W: f32 = 340.0;
 
 struct Shared {
     user_visible: AtomicBool,
@@ -398,7 +399,7 @@ impl App {
                         } else {
                             text.color(p.text)
                         };
-                        ui.label(text);
+                        ui.add(egui::Label::new(text).wrap());
                     });
                 }
             });
@@ -420,27 +421,27 @@ impl App {
                     } else {
                         ("план", p.accent)
                     };
-                    ui.label(
+                    ui.add(egui::Label::new(
                         egui::RichText::new(format!("{prefix}: {}", m.text))
                             .size(12.0)
                             .color(color),
-                    );
+                    ).wrap());
                 }
             });
 
         let has_key = deepseek::key_present(&self.cfg.llm_env_dir, self.llm_provider);
         let busy = self.deepseek.is_some();
-        ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let clicked = ui
+                .add_enabled(has_key && !busy, egui::Button::new("➤"))
+                .clicked();
             let resp = ui.add_enabled(
                 has_key && !busy,
                 egui::TextEdit::singleline(&mut self.chat_input)
                     .hint_text("дела на сегодня, завтра…")
-                    .desired_width(ui.available_width() - 30.0),
+                    .desired_width(ui.available_width()),
             );
             let enter_sent = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let clicked = ui
-                .add_enabled(has_key && !busy, egui::Button::new("➤"))
-                .clicked();
             if (enter_sent || clicked) && has_key && !busy && !self.chat_input.trim().is_empty() {
                 self.send_chat(ctx);
             }
@@ -607,6 +608,7 @@ impl eframe::App for App {
                 }
 
                 ui.spacing_mut().item_spacing.y = 6.0;
+                ui.set_max_width(CONTENT_MAX_W);
 
                 self.draw_header(ui, ctx);
 
