@@ -758,6 +758,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tray-icon",
+ "winit",
 ]
 
 [[package]]

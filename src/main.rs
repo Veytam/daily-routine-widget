@@ -549,6 +549,10 @@ impl eframe::App for App {
             return;
         }
 
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
         self.palette = self.theme.palette(self.cfg.bg_alpha);
         ctx.set_visuals(self.theme.egui_visuals());
 
@@ -789,10 +793,18 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_mouse_passthrough(true);
     }
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        native_options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_default_menu(false);
+        }));
+    }
 
     let cfg_for_app = cfg.clone();
     eframe::run_native(
