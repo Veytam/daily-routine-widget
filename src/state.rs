@@ -14,6 +14,8 @@ pub struct State {
     pub llm_provider: Option<String>,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub chat_open: bool,
 }
 
 fn path() -> PathBuf {

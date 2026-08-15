@@ -29,6 +29,8 @@ const GRIP: f32 = 16.0;
 const PRESENT_SIZE: f32 = 30.0;
 const MARGIN: f32 = 12.0;
 const CONTENT_MAX_W: f32 = 340.0;
+const CHAT_W: f32 = 360.0;
+const CHAT_H: f32 = 420.0;
 
 struct Shared {
     user_visible: AtomicBool,
@@ -45,6 +47,7 @@ struct App {
     today_label: Arc<std::sync::Mutex<String>>,
     chat: chat::History,
     chat_input: String,
+    chat_open: bool,
     deepseek: Option<deepseek::Job>,
     deepseek_since: Option<Instant>,
     currently_visible: bool,
@@ -177,6 +180,7 @@ impl App {
             today_label,
             chat,
             chat_input: String::new(),
+            chat_open: st.chat_open,
             deepseek: None,
             deepseek_since: None,
             currently_visible: true,
@@ -208,6 +212,7 @@ impl App {
             pinned: self.pinned,
             llm_provider: Some(self.llm_provider.to_string()),
             theme: Some(self.theme.label().to_string()),
+            chat_open: self.chat_open,
         }
     }
 
@@ -259,6 +264,13 @@ impl App {
                     .clicked()
                 {
                     toggle_theme = true;
+                }
+                if ui
+                    .selectable_label(self.chat_open, "💬")
+                    .on_hover_text("Чат-планировщик: открыть/закрыть отдельным окном")
+                    .clicked()
+                {
+                    self.chat_open = !self.chat_open;
                 }
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.x = 1.0;
@@ -410,8 +422,9 @@ impl App {
 
     fn draw_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette;
+        let scroll_h = (ui.available_height() - 56.0).max(60.0);
         egui::ScrollArea::vertical()
-            .max_height(180.0)
+            .max_height(scroll_h)
             .id_salt("chat-scroll")
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -613,8 +626,6 @@ impl eframe::App for App {
                 self.draw_header(ui, ctx);
 
                 self.draw_tasks(ui);
-                ui.separator();
-                self.draw_chat(ui, ctx);
 
                 draw_resize_grip(p, ui, ctx, grip_rect);
 
@@ -626,6 +637,29 @@ impl eframe::App for App {
             let target = egui::vec2(content.x.max(cur.x), content.y.max(cur.y));
             if (target.x - cur.x).abs() > 0.5 || (target.y - cur.y).abs() > 0.5 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+            }
+
+            if self.chat_open {
+                let mut want_close = false;
+                ctx.show_viewport_immediate(
+                    egui::ViewportId::from_hash_of("chat-window"),
+                    egui::ViewportBuilder::default()
+                        .with_title("Чат — план на день")
+                        .with_inner_size([CHAT_W, CHAT_H])
+                        .with_resizable(false)
+                        .with_always_on_top(),
+                    |ctx, _class| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            self.draw_chat(ui, ctx);
+                        });
+                        if ctx.input(|i| i.viewport().close_requested()) {
+                            want_close = true;
+                        }
+                    },
+                );
+                if want_close {
+                    self.chat_open = false;
+                }
             }
         }
 
