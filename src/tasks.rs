@@ -20,7 +20,7 @@ impl Store {
             return false;
         }
         let day = self.days.entry(date.to_string()).or_default();
-        if day.iter().any(|t| t.text == text) {
+        if day.iter().any(|t| t.text.to_lowercase() == text.to_lowercase()) {
             return false;
         }
         day.push(Task {
@@ -92,6 +92,14 @@ mod tests {
         let mut s = Store::default();
         assert!(s.merge("2026-08-15", "купить хлеб"));
         assert!(!s.merge("2026-08-15", "купить хлеб"));
+        assert_eq!(s.days.get("2026-08-15").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merge_dedups_case_insensitive() {
+        let mut s = Store::default();
+        assert!(s.merge("2026-08-15", "Погладить Юлю"));
+        assert!(!s.merge("2026-08-15", "погладить юлю"));
         assert_eq!(s.days.get("2026-08-15").unwrap().len(), 1);
     }
 

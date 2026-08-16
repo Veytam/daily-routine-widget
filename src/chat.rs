@@ -22,13 +22,6 @@ impl History {
             self.messages.drain(0..drop);
         }
     }
-
-    pub fn as_llm_history(&self) -> Vec<(bool, String)> {
-        self.messages
-            .iter()
-            .map(|m| (m.mine, m.text.clone()))
-            .collect()
-    }
 }
 
 fn path() -> PathBuf {

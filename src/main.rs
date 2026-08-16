@@ -475,12 +475,12 @@ impl App {
 
     fn send_chat(&mut self, ctx: &egui::Context) {
         let text = std::mem::take(&mut self.chat_input);
-        self.chat.push(true, text);
+        self.chat.push(true, text.clone());
         chat::save(&self.chat);
         let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let today_label = self.today_label.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let system = chat::system_prompt(&today, &today_label);
-        let history = self.chat.as_llm_history();
+        let history = vec![(true, text)];
         self.deepseek = Some(deepseek::ask(
             ctx.clone(),
             self.cfg.llm_env_dir.clone(),
