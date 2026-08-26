@@ -1,3 +1,4 @@
+use crate::tasks;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -48,19 +49,55 @@ pub fn save(h: &History) {
     }
 }
 
-pub fn system_prompt(today_key: &str, today_label: &str) -> String {
+pub fn system_prompt(today_key: &str, today_label: &str, tasks: &tasks::Store) -> String {
+    let existing = existing_tasks_json(tasks);
     format!(
-        "Сегодня {today_key} ({today_label}). Пользователь присылает дела вперемешку — \
-         на сегодня, завтра, другой день недели, иногда без даты (тогда дата — сегодня). \
-         Ответь ТОЛЬКО JSON-массивом без markdown и пояснений, каждый элемент вида \
-         {{\"date\":\"YYYY-MM-DD\",\"text\":\"...\"}}. Дата — абсолютная, посчитанная от \
-         сегодняшней. Текст — кратко переформулированная задача на русском, без даты внутри."
+        "Сегодня {today_key} ({today_label}). Текущий список задач (JSON, date/text/done): \
+         {existing}\n\
+         Пользователь присылает дела вперемешку — на сегодня, завтра, другой день недели, \
+         иногда без даты (тогда дата — сегодня) — либо просит удалить/отменить/убрать что-то \
+         из списка, либо очистить весь список сразу (за день или вообще всё). Ответь ТОЛЬКО \
+         JSON-массивом без markdown и пояснений, каждый элемент вида \
+         {{\"action\":\"add\"|\"delete\"|\"delete_all\",\"date\":\"YYYY-MM-DD\",\"text\":\"...\"}}. \
+         Дата — абсолютная, посчитанная от сегодняшней. Для \"delete\" date и text должны ТОЧНО \
+         совпадать с существующей задачей из списка выше. Для \"delete_all\" text не нужен; date — \
+         либо конкретный день, чтобы очистить только его, либо литерал \"all\", чтобы удалить \
+         вообще все задачи из списка выше. Текст для \"add\" — кратко переформулированная задача \
+         на русском, без даты внутри."
     )
+}
+
+fn existing_tasks_json(tasks: &tasks::Store) -> String {
+    #[derive(Serialize)]
+    struct Item<'a> {
+        date: &'a str,
+        text: &'a str,
+        done: bool,
+    }
+    let items: Vec<Item> = tasks
+        .days
+        .iter()
+        .flat_map(|(date, list)| {
+            list.iter().map(move |t| Item {
+                date,
+                text: &t.text,
+                done: t.done,
+            })
+        })
+        .collect();
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn default_action() -> String {
+    "add".to_string()
 }
 
 #[derive(Deserialize)]
 pub struct ParsedTask {
+    #[serde(default = "default_action")]
+    pub action: String,
     pub date: String,
+    #[serde(default)]
     pub text: String,
 }
 
@@ -88,15 +125,26 @@ fn strip_fence(text: &str) -> &str {
     rest.strip_suffix("```").unwrap_or(rest).trim()
 }
 
-pub fn confirmation(added: &[(String, String)]) -> String {
-    if added.is_empty() {
-        return "Ничего нового — всё уже было записано.".to_string();
+pub fn confirmation(added: &[(String, String)], removed: &[(String, String)]) -> String {
+    if added.is_empty() && removed.is_empty() {
+        return "Ничего не изменилось — не нашёл, что добавить или удалить.".to_string();
     }
-    let mut sorted = added.to_vec();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = format!("Сохранено ({}):\n", sorted.len());
-    for (date, text) in sorted {
-        out.push_str(&format!("{date} — {text}\n"));
+    let mut out = String::new();
+    if !added.is_empty() {
+        let mut sorted = added.to_vec();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        out.push_str(&format!("Сохранено ({}):\n", sorted.len()));
+        for (date, text) in sorted {
+            out.push_str(&format!("{date} — {text}\n"));
+        }
+    }
+    if !removed.is_empty() {
+        let mut sorted = removed.to_vec();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        out.push_str(&format!("Удалено ({}):\n", sorted.len()));
+        for (date, text) in sorted {
+            out.push_str(&format!("{date} — {text}\n"));
+        }
     }
     out.trim_end().to_string()
 }
@@ -148,12 +196,34 @@ mod tests {
             ("2026-08-16".to_string(), "b".to_string()),
             ("2026-08-15".to_string(), "a".to_string()),
         ];
-        let msg = confirmation(&added);
+        let msg = confirmation(&added, &[]);
         assert!(msg.find("2026-08-15").unwrap() < msg.find("2026-08-16").unwrap());
     }
 
     #[test]
+    fn confirmation_reports_removed_tasks() {
+        let removed = vec![("2026-08-15".to_string(), "купить хлеб".to_string())];
+        let msg = confirmation(&[], &removed);
+        assert!(msg.contains("Удалено"));
+        assert!(msg.contains("купить хлеб"));
+    }
+
+    #[test]
     fn confirmation_empty_is_friendly() {
-        assert!(!confirmation(&[]).contains('{'));
+        assert!(!confirmation(&[], &[]).contains('{'));
+    }
+
+    #[test]
+    fn parse_tasks_defaults_action_to_add() {
+        let tasks = parse_tasks(r#"[{"date":"2026-08-16","text":"позвонить в банк"}]"#).unwrap();
+        assert_eq!(tasks[0].action, "add");
+    }
+
+    #[test]
+    fn parse_tasks_reads_delete_action() {
+        let tasks =
+            parse_tasks(r#"[{"action":"delete","date":"2026-08-16","text":"купить хлеб"}]"#)
+                .unwrap();
+        assert_eq!(tasks[0].action, "delete");
     }
 }

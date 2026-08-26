@@ -44,11 +44,13 @@ struct App {
     shared: Arc<Shared>,
     tasks: tasks::Store,
     last_mtime: Option<std::time::SystemTime>,
+    last_carry_day: String,
     today: Arc<std::sync::Mutex<String>>,
     today_label: Arc<std::sync::Mutex<String>>,
     chat: chat::History,
     chat_input: String,
     chat_open: bool,
+    task_input: String,
     deepseek: Option<deepseek::Job>,
     deepseek_since: Option<Instant>,
     currently_visible: bool,
@@ -178,11 +180,13 @@ impl App {
             shared,
             tasks,
             last_mtime,
+            last_carry_day: String::new(),
             today,
             today_label,
             chat,
             chat_input: String::new(),
             chat_open: st.chat_open,
+            task_input: String::new(),
             deepseek: None,
             deepseek_since: None,
             currently_visible: true,
@@ -227,6 +231,17 @@ impl App {
                     self.last_mtime = Some(mtime);
                 }
             }
+        }
+    }
+
+    fn maybe_carry_over(&mut self) {
+        let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        if today.is_empty() || today == self.last_carry_day {
+            return;
+        }
+        self.last_carry_day = today.clone();
+        if self.tasks.carry_over_unfinished(&today) {
+            self.save_tasks();
         }
     }
 
@@ -384,12 +399,12 @@ impl App {
         let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let mut changed = false;
         egui::ScrollArea::vertical()
-            .max_height(220.0)
+            .max_height(ui.available_height())
             .id_salt("tasks-scroll")
             .show(ui, |ui| {
                 let Some(list) = self.tasks.days.get_mut(&today) else {
                     ui.label(
-                        egui::RichText::new("На сегодня пока пусто — напиши в чат ниже")
+                        egui::RichText::new("На сегодня пока пусто — добавь дело ниже")
                             .size(12.0)
                             .color(p.dim),
                     );
@@ -397,7 +412,7 @@ impl App {
                 };
                 if list.is_empty() {
                     ui.label(
-                        egui::RichText::new("На сегодня пока пусто — напиши в чат ниже")
+                        egui::RichText::new("На сегодня пока пусто — добавь дело ниже")
                             .size(12.0)
                             .color(p.dim),
                     );
@@ -420,6 +435,27 @@ impl App {
             });
         if changed {
             self.save_tasks();
+        }
+    }
+
+    fn draw_task_input(&mut self, ui: &mut egui::Ui) {
+        let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let mut submitted = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let clicked = ui.button("➕").clicked();
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.task_input)
+                    .hint_text("новое дело на сегодня…")
+                    .desired_width(ui.available_width()),
+            );
+            let enter_sent = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            submitted = (clicked || enter_sent) && !self.task_input.trim().is_empty();
+        });
+        if submitted {
+            let text = std::mem::take(&mut self.task_input);
+            if self.tasks.merge(&today, &text) {
+                self.save_tasks();
+            }
         }
     }
 
@@ -454,7 +490,7 @@ impl App {
             let resp = ui.add_enabled(
                 has_key && !busy,
                 egui::TextEdit::singleline(&mut self.chat_input)
-                    .hint_text("дела на сегодня, завтра…")
+                    .hint_text("удалить дело, добавить на завтра…")
                     .desired_width(ui.available_width()),
             );
             let enter_sent = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -479,7 +515,7 @@ impl App {
         chat::save(&self.chat);
         let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let today_label = self.today_label.lock().ok().map(|g| g.clone()).unwrap_or_default();
-        let system = chat::system_prompt(&today, &today_label);
+        let system = chat::system_prompt(&today, &today_label, &self.tasks);
         let history = vec![(true, text)];
         self.deepseek = Some(deepseek::ask(
             ctx.clone(),
@@ -522,13 +558,31 @@ impl App {
         match chat::parse_tasks(&reply) {
             Ok(parsed) => {
                 let mut added = Vec::new();
+                let mut removed = Vec::new();
                 for t in parsed {
-                    if self.tasks.merge(&t.date, &t.text) {
-                        added.push((t.date, t.text));
+                    match t.action.as_str() {
+                        "delete" => {
+                            if self.tasks.remove(&t.date, &t.text) {
+                                removed.push((t.date, t.text));
+                            }
+                        }
+                        "delete_all" => {
+                            let cleared = if t.date == "all" {
+                                self.tasks.clear_all()
+                            } else {
+                                self.tasks.clear_day(&t.date)
+                            };
+                            removed.extend(cleared);
+                        }
+                        _ => {
+                            if self.tasks.merge(&t.date, &t.text) {
+                                added.push((t.date, t.text));
+                            }
+                        }
                     }
                 }
                 self.save_tasks();
-                self.chat.push(false, chat::confirmation(&added));
+                self.chat.push(false, chat::confirmation(&added, &removed));
             }
             Err(e) => {
                 self.chat.push(false, e);
@@ -557,6 +611,7 @@ impl eframe::App for App {
         ctx.set_visuals(self.theme.egui_visuals());
 
         self.maybe_reload();
+        self.maybe_carry_over();
         self.poll_deepseek();
 
         if self.menubar.as_ref().is_some_and(|m| m.poll_click()) {
@@ -639,6 +694,13 @@ impl eframe::App for App {
                 ui.set_max_width(CONTENT_MAX_W);
 
                 self.draw_header(ui, ctx);
+
+                egui::TopBottomPanel::bottom("task-input-panel")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        self.draw_task_input(ui);
+                    });
 
                 self.draw_tasks(ui);
 
