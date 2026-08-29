@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -96,6 +95,17 @@ pub fn ask(
     Job { slot, pid }
 }
 
+pub fn ask_blocking(
+    autopilot_dir: &Path,
+    provider: Provider,
+    system: String,
+    history: Vec<(bool, String)>,
+    think: bool,
+) -> Result<String, String> {
+    let pid = AtomicI32::new(0);
+    run(autopilot_dir, provider, &system, &history, think, &pid)
+}
+
 fn model_defaults(provider: Provider) -> (&'static str, &'static str) {
     match provider {
         Provider::DeepSeek => ("LLM_MODEL", "deepseek-chat"),
@@ -105,7 +115,7 @@ fn model_defaults(provider: Provider) -> (&'static str, &'static str) {
 
 pub fn model_for(autopilot_dir: &Path, provider: Provider) -> String {
     let (var, default) = model_defaults(provider);
-    read_env(&autopilot_dir.join(".env"))
+    crate::envfile::read(&autopilot_dir.join(".env"))
         .get(var)
         .cloned()
         .unwrap_or_else(|| default.to_string())
@@ -130,7 +140,7 @@ fn run(
     think: bool,
     pid: &AtomicI32,
 ) -> Result<String, String> {
-    let env = read_env(&autopilot_dir.join(".env"));
+    let env = crate::envfile::read(&autopilot_dir.join(".env"));
     let (key_var, base_var, default_base, provider_name) = match provider {
         Provider::DeepSeek => (
             "LLM_API_KEY",
@@ -239,27 +249,9 @@ pub fn key_present(autopilot_dir: &Path, provider: Provider) -> bool {
         Provider::DeepSeek => "LLM_API_KEY",
         Provider::OpenAi => "OPENAI_API_KEY",
     };
-    read_env(&autopilot_dir.join(".env"))
+    crate::envfile::read(&autopilot_dir.join(".env"))
         .get(var)
         .is_some_and(|k| !k.is_empty() && k != "EMPTY")
-}
-
-fn read_env(path: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return map;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            map.insert(k.trim().to_string(), v);
-        }
-    }
-    map
 }
 
 #[cfg(test)]

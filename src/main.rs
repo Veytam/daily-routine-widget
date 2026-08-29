@@ -7,11 +7,13 @@ mod build;
 mod chat;
 mod config;
 mod deepseek;
+mod envfile;
 mod instance;
 mod menubar;
 mod state;
 mod tasks;
 mod theme;
+mod trello;
 mod winctl;
 
 use config::Config;
@@ -29,9 +31,12 @@ const SEED_TASKS: &[&str] = &[
 const GRIP: f32 = 16.0;
 const PRESENT_SIZE: f32 = 30.0;
 const MARGIN: f32 = 12.0;
-const CONTENT_MAX_W: f32 = 340.0;
+const CONTENT_MAX_W: f32 = 460.0;
 const CHAT_W: f32 = 360.0;
 const CHAT_H: f32 = 420.0;
+const INPUT_ROW_RESERVED: f32 = 34.0;
+const KANBAN_COL_H: f32 = 200.0;
+const DEL_BTN_RESERVE: f32 = 22.0;
 
 struct Shared {
     user_visible: AtomicBool,
@@ -66,6 +71,8 @@ struct App {
     present_size_before: Option<egui::Vec2>,
     present_resize_logs: u8,
     menubar: Option<menubar::Menubar>,
+    trello_creates: trello::CreateSlot,
+    trello_pull: trello::PullSlot,
 }
 
 impl App {
@@ -98,6 +105,23 @@ impl App {
                 if changed {
                     ctx.request_repaint();
                 }
+            });
+        }
+
+        let trello_creates: trello::CreateSlot = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let trello_pull: trello::PullSlot = Arc::new(std::sync::Mutex::new(None));
+        {
+            let ctx = cc.egui_ctx.clone();
+            let env_dir = cfg.trello_env_dir.clone();
+            let secs = cfg.trello_poll_secs.max(5);
+            let slot = trello_pull.clone();
+            std::thread::spawn(move || loop {
+                let result = trello::fetch_tracked_cards(&env_dir);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(result);
+                }
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_secs(secs));
             });
         }
 
@@ -202,6 +226,8 @@ impl App {
             present_size_before: None,
             present_resize_logs: 0,
             menubar: menubar::Menubar::spawn(),
+            trello_creates,
+            trello_pull,
         }
     }
 
@@ -248,6 +274,64 @@ impl App {
     fn save_tasks(&mut self) {
         tasks::save(&self.cfg.json_path, &self.tasks);
         self.last_mtime = std::fs::metadata(&self.cfg.json_path).and_then(|m| m.modified()).ok();
+    }
+
+    fn spawn_trello_create(&self, ctx: &egui::Context, date: String, text: String) {
+        trello::spawn_create(
+            ctx.clone(),
+            self.cfg.trello_env_dir.clone(),
+            self.trello_creates.clone(),
+            date,
+            text,
+            self.llm_provider,
+        );
+    }
+
+    fn drain_trello_creates(&mut self) {
+        let results = self
+            .trello_creates
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        if results.is_empty() {
+            return;
+        }
+        let mut applied = false;
+        for r in results {
+            match r.outcome {
+                Ok((card_id, updated_at)) => {
+                    if let Some(list) = self.tasks.days.get_mut(&r.date) {
+                        if let Some(t) =
+                            list.iter_mut().find(|t| t.text.to_lowercase() == r.text.to_lowercase())
+                        {
+                            t.trello_card_id = Some(card_id);
+                            t.updated_at = updated_at;
+                            applied = true;
+                        }
+                    }
+                }
+                Err(e) => eprintln!("trello: не удалось создать карточку «{}»: {e}", r.text),
+            }
+        }
+        if applied {
+            self.save_tasks();
+        }
+    }
+
+    fn poll_trello_pull(&mut self) {
+        let Some(result) = self.trello_pull.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        match result {
+            Ok(cards) => {
+                let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                if trello::reconcile(&mut self.tasks, &today, &cards) {
+                    self.save_tasks();
+                }
+            }
+            Err(e) => eprintln!("trello: не удалось опросить доску: {e}"),
+        }
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -397,65 +481,197 @@ impl App {
     fn draw_tasks(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
         let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
-        let mut changed = false;
-        egui::ScrollArea::vertical()
-            .max_height(ui.available_height())
-            .id_salt("tasks-scroll")
-            .show(ui, |ui| {
-                let Some(list) = self.tasks.days.get_mut(&today) else {
-                    ui.label(
-                        egui::RichText::new("На сегодня пока пусто — добавь дело ниже")
-                            .size(12.0)
-                            .color(p.dim),
-                    );
-                    return;
-                };
-                if list.is_empty() {
-                    ui.label(
-                        egui::RichText::new("На сегодня пока пусто — добавь дело ниже")
-                            .size(12.0)
-                            .color(p.dim),
-                    );
-                }
-                for task in list.iter_mut() {
-                    let was_done = task.done;
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut task.done, "").changed() {
-                            changed = true;
-                        }
-                        let mut text = egui::RichText::new(&task.text);
-                        text = if was_done {
-                            text.strikethrough().color(p.dim)
-                        } else {
-                            text.color(p.text)
-                        };
-                        ui.add(egui::Label::new(text).wrap());
-                    });
-                }
-            });
-        if changed {
-            self.save_tasks();
-        }
-    }
+        let mut list = self.tasks.days.remove(&today).unwrap_or_default();
+        let mut moved: Option<(String, tasks::Status)> = None;
+        let mut to_delete: Option<String> = None;
+        let mut new_task: Option<String> = None;
+        let mut dirty = false;
 
-    fn draw_task_input(&mut self, ui: &mut egui::Ui) {
-        let today = self.today.lock().ok().map(|g| g.clone()).unwrap_or_default();
-        let mut submitted = false;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clicked = ui.button("➕").clicked();
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.task_input)
-                    .hint_text("новое дело на сегодня…")
-                    .desired_width(ui.available_width()),
+        if !trello::creds_present(&self.cfg.trello_env_dir) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "нет ключей Trello в .env: {}",
+                    self.cfg.trello_env_dir.display()
+                ))
+                .size(10.0)
+                .color(p.err),
             );
-            let enter_sent = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            submitted = (clicked || enter_sent) && !self.task_input.trim().is_empty();
-        });
-        if submitted {
-            let text = std::mem::take(&mut self.task_input);
-            if self.tasks.merge(&today, &text) {
-                self.save_tasks();
+        }
+
+        ui.columns(3, |cols| {
+            for (i, status) in
+                [tasks::Status::Today, tasks::Status::InProgress, tasks::Status::Done]
+                    .into_iter()
+                    .enumerate()
+            {
+                cols[i].push_id(i, |ui| {
+                    egui::Frame::default()
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(6.0)
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(status.label()).strong().color(p.accent));
+                            let reserved =
+                                if status == tasks::Status::Today { INPUT_ROW_RESERVED } else { 0.0 };
+                            let frame = egui::Frame::default().inner_margin(4.0);
+                            let (_, payload) = ui
+                                .scope(|ui| {
+                                    ui.visuals_mut().widgets.inactive.bg_fill =
+                                        egui::Color32::TRANSPARENT;
+                                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                                    ui.dnd_drop_zone::<String, ()>(frame, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("kanban-col", i))
+                                            .max_height(KANBAN_COL_H - reserved)
+                                            .show(ui, |ui| {
+                                                let mut any = false;
+                                                for task in list.iter().filter(|t| t.status == status) {
+                                                    any = true;
+                                                    let card_resp = egui::Frame::default()
+                                                        .fill(p.card)
+                                                        .corner_radius(4)
+                                                        .inner_margin(4.0)
+                                                        .show(ui, |ui| {
+                                                            ui.set_min_width(
+                                                                ui.available_width(),
+                                                            );
+                                                            let id = egui::Id::new((
+                                                                "kanban-card",
+                                                                &today,
+                                                                &task.text,
+                                                            ));
+                                                            ui.dnd_drag_source(
+                                                                id,
+                                                                task.text.clone(),
+                                                                |ui| {
+                                                                    let mut rt =
+                                                                        egui::RichText::new(
+                                                                            &task.text,
+                                                                        );
+                                                                    rt = if status
+                                                                        == tasks::Status::Done
+                                                                    {
+                                                                        rt.strikethrough()
+                                                                            .color(p.text)
+                                                                    } else {
+                                                                        rt.color(p.text)
+                                                                    };
+                                                                    ui.with_layout(
+                                                                        egui::Layout::top_down(
+                                                                            egui::Align::LEFT,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.set_max_width(
+                                                                                (ui
+                                                                                    .available_width()
+                                                                                    - DEL_BTN_RESERVE)
+                                                                                    .max(20.0),
+                                                                            );
+                                                                            ui.add(
+                                                                                egui::Label::new(rt)
+                                                                                    .wrap(),
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+                                                    let btn_size = egui::vec2(16.0, 16.0);
+                                                    let corner =
+                                                        card_resp.response.rect.right_top();
+                                                    let btn_rect = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            corner.x - btn_size.x - 4.0,
+                                                            corner.y + 4.0,
+                                                        ),
+                                                        btn_size,
+                                                    );
+                                                    let btn_id = ui.id().with((
+                                                        "del-btn",
+                                                        &today,
+                                                        &task.text,
+                                                    ));
+                                                    let btn_resp = ui.interact(
+                                                        btn_rect,
+                                                        btn_id,
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let btn_color = if btn_resp.hovered() {
+                                                        p.err
+                                                    } else {
+                                                        p.dim
+                                                    };
+                                                    ui.painter().text(
+                                                        btn_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "🗑",
+                                                        egui::FontId::proportional(11.0),
+                                                        btn_color,
+                                                    );
+                                                    if btn_resp.hovered() {
+                                                        ui.output_mut(|o| {
+                                                            o.cursor_icon =
+                                                                egui::CursorIcon::PointingHand;
+                                                        });
+                                                    }
+                                                    if btn_resp
+                                                        .on_hover_text(
+                                                            "Удалить (в Trello — в архив)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        to_delete = Some(task.text.clone());
+                                                    }
+                                                    ui.add_space(3.0);
+                                                }
+                                                if !any {
+                                                    ui.label(
+                                                        egui::RichText::new("пусто")
+                                                            .size(11.0)
+                                                            .color(p.dim),
+                                                    );
+                                                }
+                                            });
+                                    })
+                                })
+                                .inner;
+                            if let Some(text) = payload {
+                                dirty = true;
+                                if let Some(card_id) =
+                                    tasks::apply_status_change(&mut list, &text, status)
+                                {
+                                    moved = Some((card_id, status));
+                                }
+                            }
+                            if status == tasks::Status::Today {
+                                ui.separator();
+                                new_task = draw_task_input_row(ui, &mut self.task_input);
+                            }
+                        });
+                });
             }
+        });
+
+        if let Some(text) = new_task {
+            if tasks::merge_into(&mut list, &text) {
+                dirty = true;
+                self.spawn_trello_create(&ui.ctx().clone(), today.clone(), text);
+            }
+        }
+
+        if let Some(text) = to_delete {
+            if let Some(card_id) = tasks::remove_by_text(&mut list, &text) {
+                trello::spawn_archive(self.cfg.trello_env_dir.clone(), card_id);
+            }
+            dirty = true;
+        }
+
+        self.tasks.days.insert(today, list);
+        if let Some((card_id, status)) = moved {
+            trello::spawn_move(self.cfg.trello_env_dir.clone(), card_id, status);
+        }
+        if dirty {
+            self.save_tasks();
         }
     }
 
@@ -528,7 +744,7 @@ impl App {
         self.deepseek_since = Some(Instant::now());
     }
 
-    fn poll_deepseek(&mut self) {
+    fn poll_deepseek(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.deepseek else {
             return;
         };
@@ -576,6 +792,7 @@ impl App {
                         }
                         _ => {
                             if self.tasks.merge(&t.date, &t.text) {
+                                self.spawn_trello_create(ctx, t.date.clone(), t.text.clone());
                                 added.push((t.date, t.text));
                             }
                         }
@@ -612,7 +829,9 @@ impl eframe::App for App {
 
         self.maybe_reload();
         self.maybe_carry_over();
-        self.poll_deepseek();
+        self.poll_deepseek(ctx);
+        self.drain_trello_creates();
+        self.poll_trello_pull();
 
         if self.menubar.as_ref().is_some_and(|m| m.poll_click()) {
             let prev = self.shared.user_visible.load(Ordering::Relaxed);
@@ -695,13 +914,6 @@ impl eframe::App for App {
 
                 self.draw_header(ui, ctx);
 
-                egui::TopBottomPanel::bottom("task-input-panel")
-                    .frame(egui::Frame::NONE)
-                    .show_separator_line(false)
-                    .show_inside(ui, |ui| {
-                        self.draw_task_input(ui);
-                    });
-
                 self.draw_tasks(ui);
 
                 draw_resize_grip(p, ui, ctx, grip_rect);
@@ -753,6 +965,23 @@ impl eframe::App for App {
 
         ctx.request_repaint_after(Duration::from_millis(500));
     }
+}
+
+fn draw_task_input_row(ui: &mut egui::Ui, task_input: &mut String) -> Option<String> {
+    let mut submitted_text = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let clicked = ui.button("➕").clicked();
+        let resp = ui.add(
+            egui::TextEdit::singleline(task_input)
+                .hint_text("новое дело…")
+                .desired_width(ui.available_width()),
+        );
+        let enter_sent = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (clicked || enter_sent) && !task_input.trim().is_empty() {
+            submitted_text = Some(std::mem::take(task_input));
+        }
+    });
+    submitted_text
 }
 
 fn draw_resize_grip(p: theme::Palette, ui: &mut egui::Ui, ctx: &egui::Context, grip: egui::Rect) {

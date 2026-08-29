@@ -11,6 +11,8 @@ pub struct Config {
     pub bg_alpha: u8,
     pub click_through: bool,
     pub llm_env_dir: PathBuf,
+    pub trello_env_dir: PathBuf,
+    pub trello_poll_secs: u64,
 }
 
 impl Default for Config {
@@ -27,11 +29,13 @@ impl Default for Config {
             json_path,
             x: 40.0,
             y: 60.0,
-            width: 300.0,
+            width: 460.0,
             height: 320.0,
             bg_alpha: 220,
             click_through: false,
+            trello_env_dir: llm_env_dir.clone(),
             llm_env_dir,
+            trello_poll_secs: 60,
         }
     }
 }
@@ -62,12 +66,23 @@ impl Config {
         }
         if let Ok(v) = std::env::var("ROUTINE_LLM_ENV_DIR") {
             c.llm_env_dir = PathBuf::from(v);
+            c.trello_env_dir = c.llm_env_dir.clone();
+        }
+        if let Ok(v) = std::env::var("ROUTINE_TRELLO_ENV_DIR") {
+            c.trello_env_dir = PathBuf::from(v);
+        }
+        if let Some(v) = env_u64("ROUTINE_TRELLO_POLL_SECS") {
+            c.trello_poll_secs = v;
         }
         c
     }
 }
 
 fn env_f32(k: &str) -> Option<f32> {
+    std::env::var(k).ok()?.trim().parse().ok()
+}
+
+fn env_u64(k: &str) -> Option<u64> {
     std::env::var(k).ok()?.trim().parse().ok()
 }
 

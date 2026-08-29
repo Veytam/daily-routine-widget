@@ -52,7 +52,7 @@ pub fn save(h: &History) {
 pub fn system_prompt(today_key: &str, today_label: &str, tasks: &tasks::Store) -> String {
     let existing = existing_tasks_json(tasks);
     format!(
-        "Сегодня {today_key} ({today_label}). Текущий список задач (JSON, date/text/done): \
+        "Сегодня {today_key} ({today_label}). Текущий список задач (JSON, date/text/status): \
          {existing}\n\
          Пользователь присылает дела вперемешку — на сегодня, завтра, другой день недели, \
          иногда без даты (тогда дата — сегодня) — либо просит удалить/отменить/убрать что-то \
@@ -72,7 +72,7 @@ fn existing_tasks_json(tasks: &tasks::Store) -> String {
     struct Item<'a> {
         date: &'a str,
         text: &'a str,
-        done: bool,
+        status: &'static str,
     }
     let items: Vec<Item> = tasks
         .days
@@ -81,11 +81,19 @@ fn existing_tasks_json(tasks: &tasks::Store) -> String {
             list.iter().map(move |t| Item {
                 date,
                 text: &t.text,
-                done: t.done,
+                status: status_key(t.status),
             })
         })
         .collect();
     serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn status_key(status: tasks::Status) -> &'static str {
+    match status {
+        tasks::Status::Today => "today",
+        tasks::Status::InProgress => "in_progress",
+        tasks::Status::Done => "done",
+    }
 }
 
 fn default_action() -> String {
